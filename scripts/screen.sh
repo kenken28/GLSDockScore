@@ -1,34 +1,34 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
 
-pubchemlite_data_path="./dataset/PubChemLite_CCSbase_20250905.csv"
-prepared_data_dir="./dataset/screening_ligands"
-prepared_data_path="${prepared_data_dir}/PubChemLite_processed.pkl"
-screen_results_dir="./screening_results"
-model_checkpoint_path="./checkpoints/docking_score_regression/checkpoint_final.pt"
+checkpoint="${CHECKPOINT:-./checkpoints/docking_score_regression/checkpoint_final.pt}"
+ligands="${LIGANDS:-./dataset/PubChemLite_CCSbase_20250905.csv}"
+prepared="${PREPARED_DATA:-./dataset/screening_ligands/PubChemLite_processed.pkl}"
+protein="./dataset/6LOX/6LOX.pdb"
+reference="./dataset/6LOX/6LOX_lig.sdf"
 
-
-# Prepare ligand data for screening if prepared data does not exist
-if [[ ! -d ${prepared_data_dir} ]] || [[ "$(find ${prepared_data_dir} -maxdepth 1 -type f -name "*.pkl" | wc -l)" -eq 0 ]]; then
-    python ./inference_data_prep.py \
-      --protein "./dataset/6LOX/6LOX.pdb" \
-      --label-ligand "./dataset/6LOX/6LOX_lig.sdf" \
-      --grid "./dataset/6LOX/6LOX_lig.json" \
-      --ligands $pubchemlite_data_path \
-      --prepared-data $prepared_data_path \
-      --conf-size 5 \
-      --chunk-size 10000 \
-      --num-workers 16 \
-      --max-ligands 100  # parameter for testing, remove to process all ligands
+for file in "$checkpoint" ./dataset/dict_mol.txt ./dataset/dict_pkt.txt; do
+    [[ -s "$file" ]] || { echo "Missing $file. See README.md for required files." >&2; exit 1; }
+done
+if head -c 64 "$checkpoint" | grep -q 'git-lfs.github.com/spec'; then
+    echo "Checkpoint is a Git LFS pointer. Run git lfs pull first." >&2
+    exit 1
 fi
 
-# Screen prepared ligands if prepared data exists
-if [ "$(find ${prepared_data_dir} -maxdepth 1 -type f -name "*.pkl" | wc -l)" -gt 0 ]; then
-    python ./inference_screening.py \
-      --checkpoint $model_checkpoint_path \
-      --prepared-data $prepared_data_dir \
-      --output $screen_results_dir \
-      --batch-size 64 \
-      --device "cuda"
-else
-    echo "[Error] Prepared screening data file does not exist."
+# Reusing a previous sample is an explicit choice, never inferred from stray files.
+if [[ -z "${PREPARED_DATA:-}" ]]; then
+    for file in "$protein" "$reference" "$ligands"; do
+        [[ -s "$file" ]] || { echo "Missing $file. See README.md for screening inputs." >&2; exit 1; }
+    done
+    python inference_data_prep.py \
+        --protein "$protein" --label-ligand "$reference" --grid ./dataset/6LOX/6LOX_lig.json \
+        --ligands "$ligands" --prepared-data "$prepared" \
+        --conf-size "${CONF_SIZE:-5}" --num-workers "${NUM_WORKERS:-4}" \
+        --max-ligands "${MAX_LIGANDS:-100}"
 fi
+
+python inference_screening.py \
+    --checkpoint "$checkpoint" --prepared-data "$prepared" \
+    --output "${OUTPUT:-./screening_results}" \
+    --batch-size "${BATCH_SIZE:-2}" --device "${DEVICE:-auto}"

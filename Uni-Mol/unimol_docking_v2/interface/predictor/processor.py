@@ -39,6 +39,7 @@ class Processor:
         if self.mode in ['batch_one2one', 'batch_one2many']:
             self.lmdb_name = 'batch_data'
         self.use_current_ligand_conf = use_current_ligand_conf
+        self.lmdb_map_size = int(10e9)
 
     def preprocess(self, input_protein:str, input_ligand, input_docking_grid:str, output_ligand_name:str, out_lmdb_dir:str):
         seed = 42 
@@ -225,6 +226,7 @@ class Processor:
                     "holo_coordinates": [mol.GetConformer().GetPositions().astype(np.float32)],
                     "holo_mol": mol,
                     "holo_pocket_coordinates": pcoords,
+                    "sdf_filename": os.path.basename(input_ligand),
                     "smi": smiles,
                     "pocket": input_protein,
                 },
@@ -259,6 +261,7 @@ class Processor:
                 "holo_coordinates": holo_coordinates,
                 "holo_mol": holo_mol,
                 "holo_pocket_coordinates": pcoords,
+                "sdf_filename": os.path.basename(input_ligand),
                 "smi": smiles,
                 "pocket": input_protein,
             },
@@ -284,7 +287,7 @@ class Processor:
             readahead=False,
             meminit=False,
             max_readers=1,
-            map_size=int(10e9),
+            map_size=self.lmdb_map_size,
         )
         txn_write = env_new.begin(write=True)
         print("Start preprocessing data...")

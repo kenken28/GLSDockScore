@@ -298,7 +298,6 @@ def run_inference_from_prepared(
         prepared_data_path: Path to prepared data pickle file
         checkpoint_path: Path to model checkpoint (.pt file)
         output_dir: Output directory for results
-        top_n: Number of top ligands to save as SDF files
         batch_size: Batch size for inference
         device: Device to run inference on ('cuda' or 'cpu')
     """
@@ -310,9 +309,9 @@ def run_inference_from_prepared(
 
     # Step 1: Load dictionaries
     print("\n[1/4] Loading dictionaries...")
-    script_dir = Path(__file__).parent
-    mol_dict_path = "./dataset/dict_mol.txt"
-    pocket_dict_path = "./dataset/dict_pkt.txt"
+    data_dir = Path(__file__).resolve().parent / 'dataset'
+    mol_dict_path = data_dir / 'dict_mol.txt'
+    pocket_dict_path = data_dir / 'dict_pkt.txt'
     mol_dict = Dictionary.load(str(mol_dict_path))
     pocket_dict = Dictionary.load(str(pocket_dict_path))
     mol_dict.add_symbol("[MASK]", is_special=True)
@@ -348,7 +347,7 @@ def run_inference_from_prepared(
         batch_size=batch_size,
         shuffle=False,
         collate_fn=dataset.collate_fn,
-        num_workers=4,
+        num_workers=0,
         pin_memory=True if device == 'cuda' else False,
     )
 
@@ -360,10 +359,11 @@ def run_inference_from_prepared(
     print(f"\n[4/4] Loading model checkpoint from {checkpoint_path}...")
     state = torch.load(checkpoint_path, map_location=torch.device("cpu"), weights_only=False)
     args = argparse.Namespace(**state['args'])
-    args.data = str(script_dir / "example_data")  # Set data path for dictionaries
+    args.data = str(data_dir)
 
     model = DockingPoseV2WithScoreModel(args, mol_dict, pocket_dict)
-    model.load_state_dict(state['model'], strict=False)
+    model.load_state_dict(state['model'])
+    del state
     model.eval()
 
     if device == 'cuda' and torch.cuda.is_available():
@@ -390,6 +390,8 @@ def run_inference_from_prepared(
             # Forward pass
             outputs = model(**batch['net_input'], features_only=True)
             score_predict = outputs[4]
+            if not torch.isfinite(score_predict).all():
+                raise ValueError(f"Non-finite scores in batch {i}; no results saved")
 
             for b in range(len(batch['identifiers'])):
                 results.append({
@@ -405,14 +407,10 @@ def run_inference_from_prepared(
     df_results = pd.DataFrame(results)
     df_results = df_results[['ligand_idx', 'identifier', 'smiles', 'score']]
 
-    # For each ligand, keep only the conformation with the best score
-    print("  Selecting best conformation for each ligand...")
-    df_best_max = df_results.groupby("identifier", as_index=False).max()
-    df_best_max = df_best_max.rename(columns={'score': 'score_max'})
-
-    df_best_mean = df_results[['identifier', 'score']].groupby("identifier", as_index=False).mean()
-    df_best_mean = df_best_mean.rename(columns={'score': 'score_mean'})
-    df_best = pd.merge(df_best_max, df_best_mean, on='identifier', how='inner')
+    # Each identifier belongs to exactly one input row.
+    df_best = df_results.groupby(["ligand_idx", "identifier", "smiles"], as_index=False).agg(
+        score_max=("score", "max"), score_mean=("score", "mean")
+    )
 
     # Sort by score (descending for larger = better)
     df_best = df_best.sort_values('score_mean', ascending=False)
@@ -431,21 +429,19 @@ def run_inference_from_prepared(
     print(f"  Mean score: {df_best['score_mean'].mean():.4f}")
     print(f"\nOutput files:")
     print(f"  Results CSV: {output_csv}")
+    return output_csv
 
 
-def combine_output_df(data_dir):
-    df_list = []
-    for folder in tqdm(os.listdir(data_dir)):
-        csv_path = os.path.join(data_dir, folder, 'screening_results.csv')
-        if os.path.isfile(csv_path):
-            df = pd.read_csv(csv_path)
-            df_list.append(df)
-    print(f'Proceesed {len(df_list)} data files.')
-    df = pd.concat(df_list)
-    df.sort_values('score_mean', ascending=False, inplace=True, ignore_index=True)
-    save_path = os.path.join(data_dir, f'screening_results_combined.csv')
-    df.to_csv(save_path)
-    print(f"Saved combined results to: {save_path}")
+def combine_output_df(output_dir, result_paths):
+    # Only include the files processed in this invocation.
+    df = pd.concat([pd.read_csv(p, dtype={"identifier": str}, keep_default_na=False)
+                    for p in result_paths], ignore_index=True)
+    if df["identifier"].duplicated().any():
+        raise ValueError("Duplicate identifiers across chunks. Check the prepared directory for stale files.")
+    df.sort_values("score_mean", ascending=False, inplace=True)
+    path = Path(output_dir) / "screening_results_combined.csv"
+    df.to_csv(path, index=False)
+    print(f"Saved combined results to: {path}")
 
 
 def main():
@@ -459,42 +455,39 @@ def main():
                         help='Path to prepared data file (.pkl) or directory containing multiple data files')
     parser.add_argument('--output', type=str, default='./screening_results',
                        help='Output directory')
-    parser.add_argument('--batch-size', type=int, default=64,
+    parser.add_argument('--batch-size', type=int, default=2,
                        help='Batch size for inference')
-    parser.add_argument('--device', type=str, default='cuda',
-                       choices=['cuda', 'cpu'],
+    parser.add_argument('--device', type=str, default='auto',
+                       choices=['auto', 'cuda', 'cpu'],
                        help='Device to run inference on')
 
     args = parser.parse_args()
+    if args.batch_size < 1:
+        parser.error("--batch-size must be positive")
+    if args.device == "auto":
+        args.device = "cuda" if torch.cuda.is_available() else "cpu"
+    if args.device == "cuda" and not torch.cuda.is_available():
+        parser.error("CUDA is unavailable. Use --device cpu or install a compatible PyTorch build.")
     seed_everything(42)
 
-    if os.path.isdir(args.prepared_data):
-        os.makedirs(args.output, exist_ok=True)
-        for filename in sorted(os.listdir(args.prepared_data)):
-            if filename.startswith("PubChemLite_") and filename.endswith(".pkl"):
-                output_dir = os.path.join(args.output, filename.split(".")[0])
-                if not os.path.exists(output_dir):
-                    print(f"************************* Processing {filename}... *************************")
-                    pkl_file = os.path.join(args.prepared_data, filename)
-                    run_inference_from_prepared(
-                        prepared_data_path=pkl_file,
-                        checkpoint_path=args.checkpoint,
-                        output_dir=output_dir,
-                        batch_size=args.batch_size,
-                        device=args.device,
-                    )
-        combine_output_df(args.output)
-    else:
-        run_inference_from_prepared(
-            prepared_data_path=args.prepared_data,
+    prepared = Path(args.prepared_data)
+    directory = prepared.is_dir()
+    files = sorted(prepared.glob("*.pkl")) if directory else [prepared]
+    if not files:
+        parser.error(f"No prepared .pkl files in {prepared}")
+    paths = []
+    for path in files:
+        output = Path(args.output) / path.stem if directory else Path(args.output)
+        paths.append(run_inference_from_prepared(
+            prepared_data_path=str(path),
             checkpoint_path=args.checkpoint,
-            output_dir=args.output,
+            output_dir=str(output),
             batch_size=args.batch_size,
             device=args.device,
-        )
+        ))
+    if directory:
+        combine_output_df(args.output, paths)
 
 
 if __name__ == '__main__':
     main()
-
-

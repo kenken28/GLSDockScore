@@ -1,2 +1,13 @@
-/dataset/
+/dataset/*
+!/dataset/dict_mol.txt
+!/dataset/dict_pkt.txt
 /weights/
+/screening_results/
+/checkpoints/*
+!/checkpoints/docking_score_regression/
+/checkpoints/docking_score_regression/*
+!/checkpoints/docking_score_regression/checkpoint_final.pt
+__pycache__/
+*.py[cod]
+.venv/
+wandb/

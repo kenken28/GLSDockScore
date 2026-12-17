@@ -2,6 +2,7 @@ import os
 import json
 import pickle
 import argparse
+from pathlib import Path
 import numpy as np
 import pandas as pd
 from biopandas.pdb import PandasPdb
@@ -13,11 +14,12 @@ from typing import List, Tuple
 from tqdm import tqdm
 
 
-def calculated_docking_grid_sdf(ligand_path, add_size=10):
+def calculated_docking_grid_sdf(ligand_path, add_size=10, output_grid=None):
     """Calculate docking grid given the docked ligand path"""
-    output_grid = f'{os.path.splitext(ligand_path)[0]}.json'
-    add_size = add_size
+    output_grid = output_grid or f'{os.path.splitext(ligand_path)[0]}.json'
     mol = Chem.MolFromMolFile(str(ligand_path), sanitize=False)
+    if mol is None or not mol.GetNumConformers():
+        raise ValueError(f'No readable coordinates in {ligand_path}')
     coords = mol.GetConformer(0).GetPositions().astype(np.float32)
     min_xyz = [min(coord[i] for coord in coords) for i in range(3)]
     max_xyz = [max(coord[i] for coord in coords) for i in range(3)]
@@ -75,16 +77,11 @@ class ProteinProcessor:
                 residues += [str(atom_info['chain_id'])+str(atom_info['residue_number'])]
         return patoms, pcoords, residues
 
-    def extract_pocket(self, input_protein: str, input_docking_grid: str):
+    def extract_pocket(self, input_protein: str, input_docking_grid: str, label_ligand_path: str):
         """Extract pocket atoms and coordinates from protein."""
-        try:
-            pmol = PandasPdb().read_pdb(input_protein)
-        except:
-            with open('failed_pocket.txt', 'a') as f:
-                f.write(' '.join(input_protein)+'\n')
-            return None
+        pmol = PandasPdb().read_pdb(input_protein)
         if not os.path.exists(input_docking_grid):
-            calculated_docking_grid_sdf(ligand_path=input_docking_grid.replace('.json', '.sdf'))
+            calculated_docking_grid_sdf(label_ligand_path, output_grid=input_docking_grid)
         with open(input_docking_grid, "r") as file:
             box_dict = json.load(file)
 
@@ -231,7 +228,7 @@ def process_single_ligand(args_tuple):
             'coordinates': coords_list,
             'mol': Chem.RemoveHs(mol),
         }
-    except Exception as e:
+    except (ValueError, OSError, RuntimeError, IndexError):
         return None
 
 
@@ -246,28 +243,26 @@ def prepare_data_from_df(df_ligands, data_dict, output_path, conf_size, seed=42,
     args_list = [(idx, row, conf_size, seed) for idx, row in df_ligands.iterrows()]
 
     ligand_data = []
-    failed_count = 0
-
-    results = []
+    failures = []
     with Pool(processes=num_workers) as pool:
-        async_results = [
-            pool.apply_async(process_single_ligand, (args,))
-            for args in args_list
-        ]
-        for r in tqdm(async_results, desc="Processing ligands"):
+        jobs = [pool.apply_async(process_single_ligand, (args,)) for args in args_list]
+        for (_, row, _, _), job in zip(args_list, tqdm(jobs, desc="Processing ligands")):
             try:
-                results.append(r.get(timeout=30))
-            except TimeoutError as e:
-                pass # or custom handling
-
-    for result in results:
-        if result is not None:
-            ligand_data.append(result)
-        else:
-            failed_count += 1
+                result = job.get(timeout=30)
+            except TimeoutError:
+                failures.append((row["Identifier"], "worker timeout"))
+                continue
+            if result is None:
+                failures.append((row["Identifier"], "could not read ligand or generate conformers"))
+            else:
+                ligand_data.append(result)
 
     print(f"  Successfully processed: {len(ligand_data)} ligands")
-    print(f"  Failed: {failed_count} ligands")
+    print(f"  Failed: {len(failures)} ligands")
+    report = Path(output_path).with_suffix(".failed.csv")
+    pd.DataFrame(failures, columns=["Identifier", "reason"]).to_csv(report, index=False)
+    if failures:
+        print(f"  Skipped identifiers and reasons: {report}")
 
     if len(ligand_data) == 0:
         raise ValueError("ERROR: No valid ligands to process!")
@@ -276,8 +271,10 @@ def prepare_data_from_df(df_ligands, data_dict, output_path, conf_size, seed=42,
 
     # Save to file
     print(f"\nSaving prepared data to: {output_path}")
-    with open(output_path, 'wb') as f:
+    tmp = Path(str(output_path) + '.tmp')
+    with tmp.open('wb') as f:
         pickle.dump(data_dict, f, protocol=pickle.HIGHEST_PROTOCOL)
+    tmp.replace(output_path)
 
     # Print file size
     file_size_mb = os.path.getsize(output_path) / (1024 * 1024)
@@ -310,13 +307,14 @@ def prepare_data(
     print("\nProcessing protein pocket...")
     protein_processor = ProteinProcessor()
     pocket_atoms, pocket_coords, residues, side, box_dict = protein_processor.extract_pocket(
-        protein_path, grid_path
+        protein_path, grid_path, label_ligand_path
     )
+    if not pocket_atoms:
+        raise ValueError('No protein atoms in the pocket. Check the PDB and grid.')
     print(f"  Extracted {len(pocket_atoms)} pocket atoms")
 
     if max_ligands is not None:
-        df_ligands = df_ligands.sample(frac=1, random_state=seed)
-        df_ligands = df_ligands.head(max_ligands)
+        df_ligands = df_ligands.sample(n=min(len(df_ligands), max_ligands), random_state=seed)
         print(f"  Limited to {max_ligands} ligands for testing")
 
     # Prepare output data structure
@@ -358,53 +356,47 @@ def main():
                        help='Number of conformations per ligand')
     parser.add_argument('--chunk-size', type=int, default=None,
                        help='Number of samples per data file')
-    parser.add_argument('--num-workers', type=int, default=16,
-                       help='Number of parallel workers for data preparation (default: CPU count)')
+    parser.add_argument('--num-workers', type=int, default=4,
+                       help='Number of parallel workers for data preparation (default: 4)')
     parser.add_argument('--max-ligands', type=int, default=None,
                        help='Maximum number of ligands to process (for testing)')
 
     args = parser.parse_args()
 
-    # Step 2: Load ligands
-    print("\nLoading ligands...")
-    df_ligands = pd.read_csv(args.ligands)
-    print(f"  Total ligands in CSV: {len(df_ligands)}")
+    for key in ('max_ligands', 'conf_size', 'num_workers', 'chunk_size'):
+        value = getattr(args, key)
+        if value is not None and value < 1:
+            parser.error(f"--{key.replace('_', '-')} must be positive")
 
-    dir_dir = os.path.dirname(args.prepared_data)
-    os.makedirs(dir_dir, exist_ok=True)
+    # Keep identifiers intact and avoid loading unrelated columns from large CSVs.
+    print("Loading ligands...")
+    df = pd.read_csv(args.ligands, usecols=lambda col: col in {"Identifier", "SMILES", "sdf_path"},
+                     dtype={"Identifier": str}, keep_default_na=False)
+    if df.empty or "Identifier" not in df or not ({"SMILES", "sdf_path"} & set(df)):
+        parser.error("Expected a non-empty CSV with Identifier and SMILES or sdf_path")
+    if df["Identifier"].str.strip().eq("").any() or df["Identifier"].duplicated().any():
+        parser.error("Identifier must be non-empty and unique")
+    print(f"  Total ligands in CSV: {len(df)}")
+    if args.max_ligands is not None:
+        df = df.sample(n=min(args.max_ligands, len(df)), random_state=42)
+        print(f"  Selected {len(df)} ligands for testing")
 
-    if args.chunk_size is None or (args.max_ligands is not None and args.chunk_size > args.max_ligands):
+    output = Path(args.prepared_data)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    step = args.chunk_size or len(df)
+    for start in range(0, len(df), step):
+        path = output
+        if step < len(df):
+            path = output.with_name(f"{output.stem}_{start:06d}{output.suffix}")
         prepare_data(
             protein_path=args.protein,
             label_ligand_path=args.label_ligand,
             grid_path=args.grid,
-            df_ligands=df_ligands,
-            output_path=args.prepared_data,
+            df_ligands=df.iloc[start:start + step],
+            output_path=str(path),
             conf_size=args.conf_size,
             num_workers=args.num_workers,
-            max_ligands=args.max_ligands,
         )
-    else:
-        num_rows = len(df_ligands)
-        base_name = os.path.basename(args.prepared_data)
-        tokens = base_name.split('.')
-        for i in range(0, num_rows, args.chunk_size):
-            output_path = os.path.join(dir_dir, f'{tokens[0]}_{i:02d}.{tokens[1]}')
-            if os.path.isfile(output_path):
-                continue
-            print(f" Processing sample {i}/{num_rows}")
-            chunk = df_ligands.iloc[i:i + args.chunk_size]
-            prepare_data(
-                protein_path=args.protein,
-                label_ligand_path=args.label_ligand,
-                grid_path=args.grid,
-                df_ligands=chunk,
-                output_path=output_path,
-                conf_size=args.conf_size,
-                num_workers=args.num_workers,
-                max_ligands=args.max_ligands,
-            )
-            # chunk.to_csv(output_path.replace('.pkl', '.csv'), index=False)
 
 
 if __name__ == '__main__':

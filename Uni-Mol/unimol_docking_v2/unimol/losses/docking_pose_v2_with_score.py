@@ -255,7 +255,7 @@ class DockingPoseV2WithScoreLoss(UnicoreLoss):
             metrics.log_scalar("score_mae", score_mae, sample_size, round=3)
 
             # Pearson correlation
-            if len(score_predict_arr) > 1:
+            if len(score_predict_arr) > 1 and np.ptp(score_predict_arr) and np.ptp(score_target_arr):
                 score_corr = np.corrcoef(score_predict_arr, score_target_arr)[0, 1]
                 if not np.isnan(score_corr):
                     metrics.log_scalar("score_pearson", score_corr, sample_size, round=3)

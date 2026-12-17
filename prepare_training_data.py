@@ -5,7 +5,10 @@ import lmdb
 import pandas as pd
 import random
 from tqdm import tqdm
-from rdkit import Chem
+import argparse
+import math
+import shutil
+from pathlib import Path
 from typing import Callable
 
 sys.path.append('./Uni-Mol/unimol_docking_v2')
@@ -142,6 +145,11 @@ class LMDBDatasetManager:
         self.close()
 
 
+def training_map_size(count):
+    # Windows reserves the entire writable mapping on disk, even for a tiny split.
+    return max(64, count) * 1024**2 if os.name == "nt" else int(10e9)
+
+
 def write_dicts_to_lmdb(dicts, lmdb_save_path):
     env_new = lmdb.open(
         lmdb_save_path,
@@ -151,9 +159,10 @@ def write_dicts_to_lmdb(dicts, lmdb_save_path):
         readahead=False,
         meminit=False,
         max_readers=1,
-        map_size=int(10e9),
+        map_size=training_map_size(len(dicts)),
     )
     txn_write = env_new.begin(write=True)
+    txn_write.drop(env_new.open_db(None, txn=txn_write), delete=False)
     for i, row in tqdm(enumerate(dicts), total=len(dicts)):
         pickled_row = pickle.dumps(row, protocol=-1)
         txn_write.put(f"{i}".encode("ascii"), pickled_row)
@@ -161,57 +170,70 @@ def write_dicts_to_lmdb(dicts, lmdb_save_path):
     env_new.close()
 
 
+def split_records(records, scores, seed):
+    """Attach each pose's own score and keep identical SMILES in the same split."""
+    by_file = scores.set_index("sdf_filename", verify_integrity=True)["r_i_docking_score"]
+    if not all(math.isfinite(value) for value in by_file):
+        raise ValueError("docked_results.csv contains missing or non-finite scores")
+    if sorted(row["sdf_filename"] for row in records) != sorted(by_file.index):
+        raise ValueError("Prepared SDF files do not match docked_results.csv. Check preprocessing failures.")
+
+    groups = sorted({row["smi"] for row in records})
+    if len(groups) < 2:
+        raise ValueError("At least two distinct molecules are needed for training and validation")
+    random.Random(seed).shuffle(groups)
+    valid = set(groups[:max(1, len(groups) // 10)])
+    train_rows, valid_rows = [], []
+    for row in records:
+        label = -float(by_file[row["sdf_filename"]])
+        target = valid_rows if row["smi"] in valid else train_rows
+        target.append(dict(row, score=label))
+    return train_rows, valid_rows
+
+
 def main():
-    data_dir = './dataset/training_ligands/'
-    input_protein, input_ligand, input_docking_grid = None, [], None
-    output_ligand_name, output_lmdb_dir = '', f'{data_dir}/..'
+    parser = argparse.ArgumentParser(description="Prepare training and validation LMDBs")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--smoke", action="store_true", help="Use 12 inputs in a separate directory")
+    args = parser.parse_args()
+    root = Path("dataset")
+    source = root / "training_ligands"
+    output = root / "smoke" if args.smoke else root
+    proteins, grids = sorted(source.glob("*.pdb")), sorted(source.glob("*.json"))
+    if len(proteins) != 1 or len(grids) != 1:
+        parser.error(f"Expected one PDB and one JSON grid in {source}")
+    scores = pd.read_csv(source / "docked_results.csv")
+    if not {"sdf_filename", "r_i_docking_score"}.issubset(scores):
+        parser.error("docked_results.csv requires sdf_filename and r_i_docking_score")
+    scores = scores.sort_values("sdf_filename")
+    if args.smoke:
+        scores = scores.head(12)
+    files = []
+    for filename in scores.sdf_filename:
+        if not isinstance(filename, str) or Path(filename).name != filename or not filename.endswith(".sdf"):
+            parser.error(f"Invalid SDF filename: {filename}")
+        path = source / filename
+        if not path.is_file():
+            parser.error(f"Missing {path}")
+        files.append(str(path))
+    if not files or not scores.sdf_filename.is_unique:
+        parser.error("Expected a non-empty list of unique SDF filenames")
 
-    # Process protein pdb and ligand sdf files into a lmdb dataset file using Uni-Mol data processor
-    for i, filename in enumerate(os.listdir(data_dir)):
-        filepath = os.path.join(data_dir, filename)
-        if os.path.isfile(filepath):
-            if filename.endswith(".sdf"):
-                input_ligand.append(filepath)
-            elif filename.endswith(".pdb"):
-                input_protein = filepath
-            elif filename.endswith(".json"):
-                input_docking_grid = filepath
-    input_docking_grid = [input_docking_grid] * len(input_ligand)
-    preprocessor = Processor.build_processors('batch_one2many', nthreads=8, conf_size=10, cluster=True)
-    lmdb_name = preprocessor.preprocess(input_protein, input_ligand, input_docking_grid, output_ligand_name, output_lmdb_dir)
-    lmdb_path = os.path.join(output_lmdb_dir, lmdb_name+'.lmdb')
-    print('Done:', lmdb_path)
+    output.mkdir(parents=True, exist_ok=True)
+    if args.smoke:
+        for name in ("dict_mol.txt", "dict_pkt.txt"):
+            shutil.copyfile(root / name, output / name)
 
-    # Add Schrödinger Glide scores into the lmdb dataset file
-    dataset_manager = LMDBDatasetManager(lmdb_path=lmdb_path, readonly=False)
-    df_score = pd.read_csv(os.path.join(data_dir, "docked_results.csv"))
-    score_dict = dict()
-    for row in df_score.itertuples():
-        ligand_path = os.path.join(data_dir, row.sdf_filename)
-        supp = Chem.SDMolSupplier(ligand_path)
-        mol = [mol for mol in supp if mol][0]
-        mol = Chem.AddHs(mol)
-        smiles = Chem.MolToSmiles(mol)
-        score_dict[smiles] = -row.r_i_docking_score
-    dataset_manager.add_column('score', 'smi', score_dict)
-
-    # Randomly split dataset into training dataset and validation dataset
-    df_dataset = dataset_manager.get_dataframe()
-    indices = list(range(len(df_dataset)))
-    random.shuffle(indices)
-    validation_sample_size = int(len(indices) * 0.1)
-    train_row_dicts, valid_row_dicts = [], []
-    for i, row in enumerate(df_dataset.itertuples()):
-        my_dict = row._asdict()
-        del my_dict['Index']
-        if i in indices[:validation_sample_size]:
-            valid_row_dicts.append(my_dict)
-        else:
-            train_row_dicts.append(my_dict)
-    write_dicts_to_lmdb(train_row_dicts, os.path.join(output_lmdb_dir, "train.lmdb"))
-    write_dicts_to_lmdb(valid_row_dicts, os.path.join(output_lmdb_dir, "valid.lmdb"))
-    print('Done writing train & valid datasets.')
+    processor = Processor.build_processors("batch_one2many", nthreads=8, conf_size=10, cluster=True)
+    processor.lmdb_map_size = training_map_size(len(files))
+    db = processor.preprocess(str(proteins[0]), files, [str(grids[0])] * len(files), "", str(output))
+    with LMDBDatasetManager(str(output / f"{db}.lmdb"), readonly=True) as dataset:
+        records = [dataset[i] for i in range(len(dataset))]
+    train, valid = split_records(records, scores, args.seed)
+    for split, rows in (("train", train), ("valid", valid)):
+        write_dicts_to_lmdb(rows, str(output / f"{split}.lmdb"))
+        print(f"{split}: {len(rows)} records")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

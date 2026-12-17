@@ -98,14 +98,17 @@ class StandaloneTrainer:
     def train_epoch(self, train_loader):
         """Train for one epoch."""
         self.model.train()
-        self.model.set_num_updates(self.num_updates)
+        self.loss_fn.train()
         epoch_stats = defaultdict(float)
         epoch_samples = 0
 
         start_time = time.time()
 
         for batch_idx, sample in enumerate(tqdm(train_loader)):
-            # Move sample to device
+            if self.args.max_update and self.num_updates >= self.args.max_update:
+                break
+            model = self.model.module if self.is_distributed else self.model
+            model.set_num_updates(self.num_updates)
             sample = self._move_to_device(sample)
 
             # Forward pass
@@ -117,19 +120,20 @@ class StandaloneTrainer:
 
                 # Compute loss
                 loss, sample_size, logging_output = self.loss_fn(
-                    self.model.module if self.is_distributed else self.model,
+                    self.model,
                     sample,
                     reduce=True
                 )
 
-                # Backward pass
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(f"Non-finite training loss at batch {batch_idx}")
                 loss.backward()
 
                 # Gradient clipping
                 if self.args.clip_norm > 0:
                     torch.nn.utils.clip_grad_norm_(
                         self.model.parameters(),
-                        self.args.clip_norm
+                        self.args.clip_norm, error_if_nonfinite=True
                     )
 
                 # Optimizer step
@@ -182,15 +186,17 @@ class StandaloneTrainer:
                     raise e
 
         # Average stats over epoch
-        if epoch_samples > 0:
-            for key in epoch_stats:
-                epoch_stats[key] /= epoch_samples
+        if not epoch_samples:
+            raise RuntimeError("No training samples processed. Check the dataset and batch size.")
+        for key in epoch_stats:
+            epoch_stats[key] /= epoch_samples
 
         return dict(epoch_stats)
 
     def validate(self, valid_loader, save_scores_dir=None):
         """Validate on validation set."""
         self.model.eval()
+        self.loss_fn.eval()
         valid_stats = defaultdict(float)
         valid_samples = 0
 
@@ -204,11 +210,13 @@ class StandaloneTrainer:
                 try:
                     # Forward pass
                     loss, sample_size, logging_output = self.loss_fn(
-                        self.model.module if self.is_distributed else self.model,
+                        self.model,
                         sample,
                         reduce=True
                     )
 
+                    if not torch.isfinite(loss):
+                        raise FloatingPointError(f"Non-finite validation loss at batch {batch_idx}")
                     # Collect logging outputs for metrics reduction
                     all_logging_outputs.append(logging_output)
 
@@ -235,14 +243,16 @@ class StandaloneTrainer:
                     else:
                         raise e
         if save_scores_dir is not None:
+            os.makedirs(save_scores_dir, exist_ok=True)
             save_scores_path = os.path.join(save_scores_dir, f'scores_epoch{self.epoch}.csv')
             pd.DataFrame(zip(*self.validate_scores), columns=['smi', 'gt', 'pred']).to_csv(save_scores_path)
             print('Score validation file saved')
 
         # Average stats
-        if valid_samples > 0:
-            for key in valid_stats:
-                valid_stats[key] /= valid_samples
+        if not valid_samples:
+            raise RuntimeError("No validation samples processed. Check the dataset and batch size.")
+        for key in valid_stats:
+            valid_stats[key] /= valid_samples
 
         # Reduce metrics using loss function's reduce_metrics
         from unimol.losses.docking_pose_v2_with_score import DockingPoseV2WithScoreLoss
@@ -299,11 +309,10 @@ class StandaloneTrainer:
     def load_checkpoint(self, filepath):
         """Load checkpoint."""
         if not os.path.exists(filepath):
-            logger.warning(f"Checkpoint {filepath} does not exist")
-            return False
+            raise FileNotFoundError(f"Checkpoint {filepath} does not exist")
 
         logger.info(f"Loading checkpoint from {filepath}")
-        checkpoint = torch.load(filepath, map_location=self.device)
+        checkpoint = torch.load(filepath, map_location=self.device, weights_only=False)
 
         # Load model state
         if self.is_distributed:
@@ -489,6 +498,11 @@ def get_args():
 
     args = parser.parse_args()
 
+    if min(args.batch_size, args.max_epoch, args.validate_interval, args.save_interval, args.log_interval) < 1:
+        parser.error("Batch size, epoch count and intervals must be positive")
+    if args.max_update is not None and args.max_update < 1:
+        parser.error("--max-update must be positive")
+
     # Set default wandb run name
     if args.wandb_run_name is None:
         args.wandb_run_name = f"{args.task}_lr{args.lr}_bs{args.batch_size}"
@@ -612,6 +626,8 @@ def main():
 
     start_epoch = trainer.epoch
     for epoch in range(start_epoch, args.max_epoch):
+        if args.max_update and trainer.num_updates >= args.max_update:
+            break
         trainer.epoch = epoch + 1
 
         # Get fresh iterator for this epoch
@@ -693,6 +709,8 @@ def main():
                 if (epoch + 1) % args.save_interval == 0:
                     checkpoint_path = os.path.join(args.save_dir, f'checkpoint_epoch{epoch + 1}.pt')
                     trainer.save_checkpoint(checkpoint_path, is_best=is_best)
+                elif is_best:
+                    trainer.save_checkpoint(os.path.join(args.save_dir, "checkpoint_best.pt"))
 
                 # Early stopping
                 if args.patience > 0 and trainer.patience_counter >= args.patience:
