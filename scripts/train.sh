@@ -6,7 +6,11 @@ data=./dataset
 weights=./weights/unimol_docking_v2_240517.pt
 run=docking_score_regression_new
 options=()
-for file in "$weights" "$data/dict_mol.txt" "$data/dict_pkt.txt"; do
+if [[ ! -s "$weights" ]]; then
+    echo "Missing $weights. Run bash scripts/download_weights.sh first." >&2
+    exit 1
+fi
+for file in "$data/dict_mol.txt" "$data/dict_pkt.txt"; do
     [[ -s "$file" ]] || { echo "Missing $file. See README.md for training inputs." >&2; exit 1; }
 done
 

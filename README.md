@@ -69,22 +69,48 @@ For Conda, replace the first two commands with `conda create -n glsdockscore pyt
 
 All three setups use CPU. The original GPU setup pairs PyTorch 2.0.0 with CUDA 11.7 and the corresponding Uni-Core wheel. Use that combination only on compatible hardware. Newer GPUs may require a different PyTorch and Uni-Core build. GPU execution has not been verified here.
 
-## 3. Add the external inputs
+## 3. Download the model and data
 
-The project [dataset](https://drive.google.com/drive/folders/1oFHXCt-ehW6TqihMwcAHw5NSSQct2UPb) requires separate Drive access. Merge its contents into the existing `dataset/` directory so the paths match the table below.
+Run the commands below from the repository root in Bash or Git Bash. Choose the model for your workflow. The setup tests in section 2 require neither file.
+
+### Screening with the trained GLSDockScore model
+
+1. Create the destination directory with `mkdir -p checkpoints/docking_score_regression`.
+2. Open [checkpoint_final.pt on Google Drive](https://drive.google.com/file/d/18Z2GVKczkKRYf3sIFmrUYsMrywz_y63a/view) and select **Download**. Sign in with an account that has access or request access from the owner.
+3. Save the file as `checkpoints/docking_score_regression/checkpoint_final.pt` (555,480,667 bytes). Run the following commands to verify the download and score the included example on CPU.
+
+```bash
+echo '6db348db3255798b1d67d3ede809762db96230629b08c4210cf772722a1fa321  checkpoints/docking_score_regression/checkpoint_final.pt' | sha256sum -c - &&
+bash scripts/smoke.sh
+```
+
+Expect `OK` and `Smoke test passed`. This example uses the bundled data. For GLS1 screening, add the dataset below and continue to [section 4](#4-screen-gls1-inputs).
+
+### Fine-tuning from Uni-Mol Docking V2
+
+Download the starting weights from the [official Uni-Mol Docking V2 page](https://github.com/deepmodeling/Uni-Mol/tree/main/unimol_docking_v2#model-weights) with the following command. This step is only needed for training.
+
+```bash
+bash scripts/download_weights.sh
+```
+
+The script uses `curl` and `sha256sum` to download and verify `weights/unimol_docking_v2_240517.pt` (486,981,553 bytes). It checks an existing file without overwriting it. For a manual download, follow the download link under **Model weights** on the official page, save the file at the same path and run the script to verify it.
+
+### Project data
+
+The [dataset on Google Drive](https://drive.google.com/drive/folders/1oFHXCt-ehW6TqihMwcAHw5NSSQct2UPb) requires separate Drive access. Merge its contents into the existing `dataset/` directory so the paths match the table below.
 
 | Workflow | Files relative to the repository root |
 | --- | --- |
 | Both | `dataset/dict_mol.txt` and `dataset/dict_pkt.txt` are already tracked |
 | GLS1 screening | `dataset/6LOX/6LOX.pdb`, `dataset/6LOX/6LOX_lig.sdf` and `dataset/PubChemLite_CCSbase_20250905.csv` |
 | Fine-tuning | `dataset/training_ligands/` with one PDB, one JSON grid, `docked_results.csv` and all referenced SDF files |
-| Fine-tuning | Uni-Mol Docking V2 starting weights in `weights/` |
 
 The [PubChemLite CSV](https://pubchemlite.lcsb.uni.lu/) is also available upstream. Its contents may change between releases. Only load models, LMDBs and prepared pickle files from trusted sources.
 
 ## 4. Screen GLS1 inputs
 
-Screening requires a trained model. If you need to train one, follow [section 5](#5-check-training-and-fine-tune) first, then add `--finetuned` to the screening commands below to use your best validation result.
+The commands below use the GLSDockScore model from section 3. To use your own model after [fine-tuning](#5-check-training-and-fine-tune), append `--finetuned` to each `bash scripts/screen.sh` command.
 
 Run the two-row check first. The second command prepares the default sample of 100 CSV rows with five conformers per row. Input selection uses seed 42. The missing `6LOX_lig.json` grid is generated from the reference SDF on first use. If the reference changes, regenerate the grid.
 

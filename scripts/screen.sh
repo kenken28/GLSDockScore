@@ -20,7 +20,7 @@ for file in ./dataset/dict_mol.txt ./dataset/dict_pkt.txt; do
     [[ -s "$file" ]] || { echo "Missing $file. See README.md for required files." >&2; exit 1; }
 done
 if [[ ! -s "$checkpoint" ]] || head -c 64 "$checkpoint" | grep -q 'git-lfs.github.com/spec'; then
-    echo "Missing trained model. See README.md section 5 to train one and run screening with --finetuned." >&2
+    echo "Missing trained model at $checkpoint. See README.md section 3 for the download or section 5 for local training." >&2
     exit 1
 fi
 
