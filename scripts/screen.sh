@@ -3,16 +3,24 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 checkpoint="${CHECKPOINT:-./checkpoints/docking_score_regression/checkpoint_final.pt}"
+if [[ ${1:-} == --finetuned ]]; then
+    checkpoint="./checkpoints/docking_score_regression_new/checkpoint_best.pt"
+    shift
+fi
+if (( $# )); then
+    echo "Usage: bash scripts/screen.sh [--finetuned]" >&2
+    exit 2
+fi
 ligands="${LIGANDS:-./dataset/PubChemLite_CCSbase_20250905.csv}"
 prepared="${PREPARED_DATA:-./dataset/screening_ligands/PubChemLite_processed.pkl}"
 protein="./dataset/6LOX/6LOX.pdb"
 reference="./dataset/6LOX/6LOX_lig.sdf"
 
-for file in "$checkpoint" ./dataset/dict_mol.txt ./dataset/dict_pkt.txt; do
+for file in ./dataset/dict_mol.txt ./dataset/dict_pkt.txt; do
     [[ -s "$file" ]] || { echo "Missing $file. See README.md for required files." >&2; exit 1; }
 done
-if head -c 64 "$checkpoint" | grep -q 'git-lfs.github.com/spec'; then
-    echo "Checkpoint is a Git LFS pointer. Run git lfs pull first." >&2
+if [[ ! -s "$checkpoint" ]] || head -c 64 "$checkpoint" | grep -q 'git-lfs.github.com/spec'; then
+    echo "Missing trained model. See README.md section 5 to train one and run screening with --finetuned." >&2
     exit 1
 fi
 

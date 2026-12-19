@@ -2,25 +2,18 @@
 
 GLSDockScore predicts a docking score for a ligand in the GLS1 binding pocket using a modified Uni-Mol Docking V2 model. The training target is the **negative** of the Glide `r_i_docking_score` field. Higher predictions correspond to more favorable predicted docking scores. These predictions do not measure experimental binding affinity.
 
-## 1. Clone with Git LFS
-
-Install [Git LFS](https://git-lfs.com/) and authenticate to GitHub with a repository account. Run these commands in a directory with several GB free.
+## 1. Clone the repository
 
 ```bash
-git lfs install
 git clone https://github.com/kenken28/GLSDockScore.git
 cd GLSDockScore
-git lfs pull
-git lfs fsck
 ```
 
-**Reviewing the setup changes before they land on `main`?** After cloning, run `git switch fix/reproducible-setup` from inside `GLSDockScore/` before continuing to step 2. Skip this step once the changes are merged.
+The repository includes the modified Uni-Mol source and both dictionaries.
 
-The clone includes the modified `Uni-Mol/` source, both dictionaries and the 555,480,667-byte inference checkpoint at `checkpoints/docking_score_regression/checkpoint_final.pt`. Keep that Uni-Mol copy. It includes the scoring model, task, loss and numerical fix. No additional clone or manual source edit is needed.
+## 2. Install dependencies and verify the setup
 
-## 2. Run a self-contained check
-
-Choose one environment below. The smoke test prepares the example included in `Uni-Mol/unimol_docking_v2/example_data/`, loads the real checkpoint on CPU and writes one row to `screening_results/smoke/screening_results.csv`. Expect **Smoke test passed**. This checks the software and file formats. It does not validate predictive accuracy on GLS1.
+Choose one environment below. The regression tests run on CPU using small, temporary inputs. The last line should read `OK`. You can run these tests immediately after installation, before adding any external data or training a model.
 
 ### Windows with Python 3.10 and Git Bash
 
@@ -36,7 +29,7 @@ git -c core.autocrlf=false clone --depth 1 --branch 0.0.3 https://github.com/dpt
 python -m pip install -r requirements.txt .venv/Uni-Core/dist/unicore-0.0.1-py3-none-any.whl
 python -m pip check
 export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=4
-bash scripts/smoke.sh
+python -m unittest discover -s tests -v
 ```
 
 In a new Git Bash session, run `source .venv/Scripts/activate` again. Uni-Core is a dependency separate from the bundled Uni-Mol code.
@@ -49,7 +42,7 @@ Use Docker Desktop with Linux containers or Docker Engine on x86-64. From the re
 
 ```bash
 docker build -t glsdockscore:cpu .
-docker run --rm -v "${PWD}:/work" glsdockscore:cpu
+docker run --rm -v "${PWD}:/work" glsdockscore:cpu python -m unittest discover -s tests -v
 ```
 
 The image contains dependencies only. The mount makes the clone available and keeps outputs on the host. For the remaining Bash commands, open a shell in the same image.
@@ -69,33 +62,29 @@ python -m pip install 'torch==2.0.0+cpu' --extra-index-url https://download.pyto
 python -m pip install -r requirements.txt
 python -m pip check
 export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=4
-bash scripts/smoke.sh
+python -m unittest discover -s tests -v
 ```
 
 For Conda, replace the first two commands with `conda create -n glsdockscore python=3.10 pip -y` and `conda activate glsdockscore`. Install PyTorch **before** Uni-Core. NumPy is pinned below 2 for this RDKit build. On CPU, Uni-Core may print warnings about unavailable fused CUDA extensions and use its PyTorch implementations.
 
 All three setups use CPU. The original GPU setup pairs PyTorch 2.0.0 with CUDA 11.7 and the corresponding Uni-Core wheel. Use that combination only on compatible hardware. Newer GPUs may require a different PyTorch and Uni-Core build. GPU execution has not been verified here.
 
-Run regression tests from the project root in your chosen environment.
-
-```bash
-python -m unittest discover -s tests -v
-```
-
 ## 3. Add the external inputs
 
-The project [dataset](https://drive.google.com/drive/folders/1oFHXCt-ehW6TqihMwcAHw5NSSQct2UPb) and [weights](https://drive.google.com/drive/folders/17HeFV7avrjWfj-N4msPh4EmkiLv3uG8j) folders require separate Drive access. Extract them directly into the clone, merging the existing `dataset/` directory. Avoid an extra nested `dataset/dataset/` level. The smoke test above needs neither download.
+The project [dataset](https://drive.google.com/drive/folders/1oFHXCt-ehW6TqihMwcAHw5NSSQct2UPb) requires separate Drive access. Merge its contents into the existing `dataset/` directory so the paths match the table below.
 
 | Workflow | Files relative to the repository root |
 | --- | --- |
 | Both | `dataset/dict_mol.txt` and `dataset/dict_pkt.txt` are already tracked |
 | GLS1 screening | `dataset/6LOX/6LOX.pdb`, `dataset/6LOX/6LOX_lig.sdf` and `dataset/PubChemLite_CCSbase_20250905.csv` |
 | Fine-tuning | `dataset/training_ligands/` with one PDB, one JSON grid, `docked_results.csv` and all referenced SDF files |
-| Fine-tuning | `weights/unimol_docking_v2_240517.pt` (486,981,553 bytes) |
+| Fine-tuning | Uni-Mol Docking V2 starting weights in `weights/` |
 
-The [PubChemLite](https://pubchemlite.lcsb.uni.lu/) CSV and [Uni-Mol Docking V2](https://github.com/deepmodeling/Uni-Mol/tree/main/unimol_docking_v2#model-weights) starting weights are also available upstream. Their releases may change. The project-specific pocket and labeled training data are separate inputs. Only load checkpoints, LMDBs and prepared pickle files from trusted sources.
+The [PubChemLite CSV](https://pubchemlite.lcsb.uni.lu/) is also available upstream. Its contents may change between releases. Only load models, LMDBs and prepared pickle files from trusted sources.
 
 ## 4. Screen GLS1 inputs
+
+Screening requires a trained model. If you need to train one, follow [section 5](#5-check-training-and-fine-tune) first, then add `--finetuned` to the screening commands below to use your best validation result.
 
 Run the two-row check first. The second command prepares the default sample of 100 CSV rows with five conformers per row. Input selection uses seed 42. The missing `6LOX_lig.json` grid is generated from the reference SDF on first use. If the reference changes, regenerate the grid.
 
@@ -110,7 +99,7 @@ In a Windows CPU run with the September 2025 CSV, 95 of the 100 sampled rows pro
 
 - Use `LIGANDS=/path/to/file.csv` to supply a CSV with unique, non-empty `Identifier` values and a `SMILES` column. Alternatively, use `sdf_path` instead of `SMILES`.
 - Use `DEVICE=cpu` or `DEVICE=cuda` to override automatic detection. Lower `BATCH_SIZE` or `NUM_WORKERS` for limited memory. The defaults are 2 and 4.
-- To reuse prepared data, set `PREPARED_DATA` to one pickle or to a directory of related pickles. This bypasses sampling and preparation. Set `CHECKPOINT` to select a different trained model.
+- To reuse prepared data, set `PREPARED_DATA` to one pickle or to a directory of related pickles. This bypasses sampling and preparation.
 
 For a full CSV run, use a **fresh directory for each input set**. This is substantially more expensive than the sample. The following commands process the CSV in chunks, then write `screening_results/full/screening_results_combined.csv`.
 
@@ -127,7 +116,7 @@ The training CSV must have one row per pose, a unique `sdf_filename` basename an
 bash scripts/train.sh --smoke
 ```
 
-This uses the first 12 filenames in sorted order, runs one optimizer update and validates. It writes separate LMDB files under `dataset/smoke/` and checkpoints plus `scores_epoch1.csv` under `checkpoints/smoke/`. A smoke checkpoint is only for testing.
+This test uses the first 12 filenames in sorted order, runs one optimizer update and validates. It writes separate LMDB files under `dataset/smoke/` and saves validation scores in `scores_epoch1.csv`. Use the full training run for screening.
 
 For a full run, rebuild any LMDBs created by older code or after changing training inputs. The launcher otherwise reuses both `dataset/train.lmdb` and `dataset/valid.lmdb` when they exist.
 
@@ -136,8 +125,10 @@ python prepare_training_data.py
 bash scripts/train.sh
 ```
 
-The launcher defaults to 50 epochs, batch size 32, early stopping after 10 validations without improvement and W&B disabled. Full training can require substantial RAM, disk and compute. Pass `--batch-size 1` to reduce memory use. The best validation checkpoint and final checkpoint are under `checkpoints/docking_score_regression_new/`. The bundled inference checkpoint remains separate.
+The launcher defaults to 50 epochs, batch size 32, early stopping after 10 validations without improvement and W&B disabled. Full training can require substantial RAM, disk and compute. Pass `--batch-size 1` to reduce memory use.
+
+After training, run screening with the model that achieved the lowest validation loss.
 
 ```bash
-CHECKPOINT=checkpoints/docking_score_regression_new/checkpoint_best.pt OUTPUT=screening_results/finetuned bash scripts/screen.sh
+OUTPUT=screening_results/finetuned bash scripts/screen.sh --finetuned
 ```
