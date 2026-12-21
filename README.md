@@ -1,6 +1,8 @@
 # GLSDockScore
 
-GLSDockScore predicts a docking score for a ligand in the GLS1 binding pocket using a modified Uni-Mol Docking V2 model. The training target is the **negative** of the Glide `r_i_docking_score` field. Higher predictions correspond to more favorable predicted docking scores. These predictions do not measure experimental binding affinity.
+GLSDockScore extends Uni-Mol Docking V2 (Alcaide et al., 2024) with a regression head that predicts docking scores for ligands in the GLS1 binding pocket.
+
+The training target is the **negative** of the Glide `r_i_docking_score` field. Higher predictions correspond to more favorable predicted docking scores. These predictions do not measure experimental binding affinity.
 
 ## 1. Clone the repository
 
@@ -88,7 +90,7 @@ Expect `OK` and `Smoke test passed`. This example uses the bundled data. For GLS
 
 ### Fine-tuning from Uni-Mol Docking V2
 
-Download the starting weights from the [official Uni-Mol Docking V2 page](https://github.com/deepmodeling/Uni-Mol/tree/main/unimol_docking_v2#model-weights) with the following command. This step is only needed for training.
+For training, use the following command to download the pretrained weights for Uni-Mol Docking V2 (Alcaide et al., 2024) from the [official model page](https://github.com/deepmodeling/Uni-Mol/tree/main/unimol_docking_v2#model-weights).
 
 ```bash
 bash scripts/download_weights.sh
@@ -158,3 +160,7 @@ After training, run screening with the model that achieved the lowest validation
 ```bash
 OUTPUT=screening_results/finetuned bash scripts/screen.sh --finetuned
 ```
+
+## Reference
+
+Alcaide, E., Gao, Z., Ke, G., Li, Y., Zhang, L., Zheng, H., & Zhou, G. (2024). *Uni-Mol Docking V2: Towards Realistic and Accurate Binding Pose Prediction*. arXiv:2405.11769. https://arxiv.org/abs/2405.11769
